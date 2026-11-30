@@ -16,8 +16,9 @@ import (
 )
 
 type Client struct {
-	url    string
-	client *http.Client
+	url       string
+	client    *http.Client
+	transport *http.Transport
 }
 
 type request struct {
@@ -41,7 +42,8 @@ func New(baseURL string, timeout time.Duration, tracerProvider trace.TracerProvi
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	return &Client{
-		url: parsedURL.String(),
+		url:       parsedURL.String(),
+		transport: transport,
 		client: &http.Client{
 			Timeout: timeout,
 			Transport: otelhttp.NewTransport(
@@ -93,5 +95,5 @@ func (c *Client) RequestPosition(ctx context.Context, driverID, tripID uuid.UUID
 }
 
 func (c *Client) CloseIdleConnections() {
-	c.client.CloseIdleConnections()
+	c.transport.CloseIdleConnections()
 }
