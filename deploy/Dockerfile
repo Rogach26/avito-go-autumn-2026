@@ -20,6 +20,6 @@ FROM scratch
 COPY --from=builder --chown=65532:65532 /trip-service /trip-service
 
 USER 65532:65532
-EXPOSE 8080
+EXPOSE 8080 9091
 
 ENTRYPOINT ["/trip-service"]

@@ -1,6 +1,7 @@
 package trip
 
 import (
+	"math"
 	"time"
 
 	"github.com/google/uuid"
@@ -182,10 +183,10 @@ func validate(trip Trip) error {
 }
 
 func validateCoordinates(field string, coordinates Coordinates) error {
-	if coordinates.Latitude < -90 || coordinates.Latitude > 90 {
+	if math.IsNaN(coordinates.Latitude) || coordinates.Latitude < -90 || coordinates.Latitude > 90 {
 		return &ValidationError{Field: field + ".latitude", Reason: "must be between -90 and 90"}
 	}
-	if coordinates.Longitude < -180 || coordinates.Longitude > 180 {
+	if math.IsNaN(coordinates.Longitude) || coordinates.Longitude < -180 || coordinates.Longitude > 180 {
 		return &ValidationError{Field: field + ".longitude", Reason: "must be between -180 and 180"}
 	}
 	return nil

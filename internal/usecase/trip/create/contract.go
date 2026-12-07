@@ -16,6 +16,7 @@ type (
 
 	txManager interface {
 		Do(ctx context.Context, fn func(ctx context.Context) error) error
+		AfterCommit(ctx context.Context, fn func())
 	}
 
 	tripMetrics interface {

@@ -23,6 +23,7 @@ func TestUseCaseExecute(t *testing.T) {
 	repository := NewMocktripRepository(controller)
 	txManager := NewMocktxManager(controller)
 	metrics := NewMocktripMetrics(controller)
+	publisher := NewMocktripEventPublisher(controller)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	current := activeTrip()
 	completed := current
@@ -36,9 +37,10 @@ func TestUseCaseExecute(t *testing.T) {
 	repository.EXPECT().Get(gomock.Any(), current.ID).Return(current, nil)
 	repository.EXPECT().Complete(gomock.Any(), current.ID, gomock.Any()).Return(completed, nil)
 	repository.EXPECT().AppendStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+	publisher.EXPECT().Publish(gomock.Any(), completed).Return(nil)
 	metrics.EXPECT().Completed(gomock.Any())
 
-	result, err := finish.New(repository, txManager, metrics, logger).Execute(context.Background(), current.ID)
+	result, err := finish.New(repository, txManager, metrics, publisher, logger).Execute(context.Background(), current.ID)
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -54,6 +56,7 @@ func TestUseCaseExecuteCompleted(t *testing.T) {
 	repository := NewMocktripRepository(controller)
 	txManager := NewMocktxManager(controller)
 	metrics := NewMocktripMetrics(controller)
+	publisher := NewMocktripEventPublisher(controller)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	current := activeTrip()
 	current.Status = model.TripStatusCompleted
@@ -65,9 +68,42 @@ func TestUseCaseExecuteCompleted(t *testing.T) {
 	)
 	repository.EXPECT().Get(gomock.Any(), current.ID).Return(current, nil)
 
-	_, err := finish.New(repository, txManager, metrics, logger).Execute(context.Background(), current.ID)
+	_, err := finish.New(repository, txManager, metrics, publisher, logger).Execute(context.Background(), current.ID)
 	if !errors.Is(err, tripdomain.ErrTripCompleted) {
 		t.Fatalf("expected ErrTripCompleted, got %v", err)
+	}
+}
+
+func TestUseCaseExecuteIgnoresPublishError(t *testing.T) {
+	t.Parallel()
+
+	controller := gomock.NewController(t)
+	repository := NewMocktripRepository(controller)
+	txManager := NewMocktxManager(controller)
+	metrics := NewMocktripMetrics(controller)
+	publisher := NewMocktripEventPublisher(controller)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	current := activeTrip()
+	completed := current
+	completed.Status = model.TripStatusCompleted
+	finishedAt := time.Now().UTC()
+	completed.FinishedAt = &finishedAt
+
+	txManager.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, fn func(context.Context) error) error { return fn(ctx) },
+	)
+	repository.EXPECT().Get(gomock.Any(), current.ID).Return(current, nil)
+	repository.EXPECT().Complete(gomock.Any(), current.ID, gomock.Any()).Return(completed, nil)
+	repository.EXPECT().AppendStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+	publisher.EXPECT().Publish(gomock.Any(), completed).Return(errors.New("broker unavailable"))
+	metrics.EXPECT().Completed(gomock.Any())
+
+	result, err := finish.New(repository, txManager, metrics, publisher, logger).Execute(context.Background(), current.ID)
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if result.Status != model.TripStatusCompleted {
+		t.Fatalf("expected completed status, got %s", result.Status)
 	}
 }
 

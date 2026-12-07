@@ -15,6 +15,14 @@ generate:
 		-include-operation-ids createTrip,getTrip,finishTrip,createTripPosition,listTripPositions,health,ready \
 		-o internal/generated/api.gen.go \
 		contracts/openapi/trip-service.openapi.yaml
+	protoc \
+		--plugin=protoc-gen-go="$$(go tool -n protoc-gen-go)" \
+		--plugin=protoc-gen-go-grpc="$$(go tool -n protoc-gen-go-grpc)" \
+		--go_out=internal/generated --go_opt=paths=source_relative \
+		--go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative \
+		-I contracts/proto \
+		contracts/proto/trip/v1/trip_service.proto \
+		contracts/proto/push/v1/push.proto
 	go generate ./...
 
 migrate:
@@ -38,7 +46,7 @@ test:
 	go tool cover -func=$(COVERAGE_FILE)
 
 test-integration:
-	@$(load_env) go test -race -count=2 -tags=integration ./internal/repository/...
+	@$(load_env) go test -race -count=2 -tags=integration ./internal/repository/... ./internal/consumer/...
 
 lint:
 	golangci-lint run
