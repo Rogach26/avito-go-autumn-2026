@@ -25,4 +25,8 @@ type (
 	tripMetrics interface {
 		Completed(ctx context.Context)
 	}
+
+	tripEventPublisher interface {
+		Publish(ctx context.Context, trip model.Trip) error
+	}
 )

@@ -34,6 +34,25 @@ type Config struct {
 	PositionQueueSize       int
 	PushHTTPURL             string
 	PushRequestTimeout      time.Duration
+	GRPCAddr                string
+	PushGRPCAddr            string
+	BrokerBrokers           []string
+	BrokerRequestTimeout    time.Duration
+	TripEventsTopic         string
+	TripCommandsTopic       string
+	TripCommandsDLQTopic    string
+	ConsumerGroup           string
+}
+
+type grpcAndKafkaConfig struct {
+	grpcAddr             string
+	pushGRPCAddr         string
+	brokerBrokers        []string
+	brokerRequestTimeout time.Duration
+	tripEventsTopic      string
+	tripCommandsTopic    string
+	tripCommandsDLQ      string
+	consumerGroup        string
 }
 
 func Load() (Config, error) {
@@ -140,11 +159,12 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	pushHTTPURL, err := readRequiredStringEnv("PUSH_HTTP_URL")
+	pushHTTPURL := strings.TrimSpace(os.Getenv("PUSH_HTTP_URL"))
+	pushRequestTimeout, err := readDurationEnv("PUSH_REQUEST_TIMEOUT")
 	if err != nil {
 		return Config{}, err
 	}
-	pushRequestTimeout, err := readDurationEnv("PUSH_REQUEST_TIMEOUT")
+	grpcAndKafka, err := loadGRPCAndKafkaConfig()
 	if err != nil {
 		return Config{}, err
 	}
@@ -174,6 +194,60 @@ func Load() (Config, error) {
 		PositionQueueSize:       positionQueueSize,
 		PushHTTPURL:             pushHTTPURL,
 		PushRequestTimeout:      pushRequestTimeout,
+		GRPCAddr:                grpcAndKafka.grpcAddr,
+		PushGRPCAddr:            grpcAndKafka.pushGRPCAddr,
+		BrokerBrokers:           grpcAndKafka.brokerBrokers,
+		BrokerRequestTimeout:    grpcAndKafka.brokerRequestTimeout,
+		TripEventsTopic:         grpcAndKafka.tripEventsTopic,
+		TripCommandsTopic:       grpcAndKafka.tripCommandsTopic,
+		TripCommandsDLQTopic:    grpcAndKafka.tripCommandsDLQ,
+		ConsumerGroup:           grpcAndKafka.consumerGroup,
+	}, nil
+}
+
+func loadGRPCAndKafkaConfig() (grpcAndKafkaConfig, error) {
+	grpcAddr, err := readRequiredStringEnv("GRPC_ADDR")
+	if err != nil {
+		return grpcAndKafkaConfig{}, err
+	}
+	pushGRPCAddr, err := readRequiredStringEnv("PUSH_GRPC_ADDR")
+	if err != nil {
+		return grpcAndKafkaConfig{}, err
+	}
+	brokerBrokers, err := readStringListEnv("BROKER_BROKERS")
+	if err != nil {
+		return grpcAndKafkaConfig{}, err
+	}
+	brokerRequestTimeout, err := readDurationEnv("BROKER_REQUEST_TIMEOUT")
+	if err != nil {
+		return grpcAndKafkaConfig{}, err
+	}
+	tripEventsTopic, err := readRequiredStringEnv("TRIP_EVENTS_TOPIC")
+	if err != nil {
+		return grpcAndKafkaConfig{}, err
+	}
+	tripCommandsTopic, err := readRequiredStringEnv("TRIP_COMMANDS_TOPIC")
+	if err != nil {
+		return grpcAndKafkaConfig{}, err
+	}
+	tripCommandsDLQ, err := readRequiredStringEnv("TRIP_COMMANDS_DLQ_TOPIC")
+	if err != nil {
+		return grpcAndKafkaConfig{}, err
+	}
+	consumerGroup, err := readRequiredStringEnv("CONSUMER_GROUP")
+	if err != nil {
+		return grpcAndKafkaConfig{}, err
+	}
+
+	return grpcAndKafkaConfig{
+		grpcAddr:             grpcAddr,
+		pushGRPCAddr:         pushGRPCAddr,
+		brokerBrokers:        brokerBrokers,
+		brokerRequestTimeout: brokerRequestTimeout,
+		tripEventsTopic:      tripEventsTopic,
+		tripCommandsTopic:    tripCommandsTopic,
+		tripCommandsDLQ:      tripCommandsDLQ,
+		consumerGroup:        consumerGroup,
 	}, nil
 }
 
@@ -184,6 +258,24 @@ func readRequiredStringEnv(name string) (string, error) {
 		return "", fmt.Errorf("%s is required", name)
 	}
 	return value, nil
+}
+
+func readStringListEnv(name string) ([]string, error) {
+	value, err := readRequiredStringEnv(name)
+	if err != nil {
+		return nil, err
+	}
+
+	parts := strings.Split(value, ",")
+	values := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, fmt.Errorf("%s contains an empty value", name)
+		}
+		values = append(values, part)
+	}
+	return values, nil
 }
 
 func readDurationEnv(name string) (time.Duration, error) {

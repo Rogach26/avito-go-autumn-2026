@@ -6,36 +6,52 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Rogach26/avito-go-autumn-2026/internal/config"
+	"github.com/Rogach26/avito-go-autumn-2026/internal/consumer/tripcommands"
 	pushgateway "github.com/Rogach26/avito-go-autumn-2026/internal/gateway/push"
+	grpcserver "github.com/Rogach26/avito-go-autumn-2026/internal/grpc"
+	grpctrip "github.com/Rogach26/avito-go-autumn-2026/internal/grpc/trip"
+	grpcaddposition "github.com/Rogach26/avito-go-autumn-2026/internal/grpc/trip/addposition"
+	grpccreate "github.com/Rogach26/avito-go-autumn-2026/internal/grpc/trip/create"
+	grpcfinish "github.com/Rogach26/avito-go-autumn-2026/internal/grpc/trip/finish"
+	grpcget "github.com/Rogach26/avito-go-autumn-2026/internal/grpc/trip/get"
+	grpclistpositions "github.com/Rogach26/avito-go-autumn-2026/internal/grpc/trip/listpositions"
 	httpapi "github.com/Rogach26/avito-go-autumn-2026/internal/http"
 	createpositionhttp "github.com/Rogach26/avito-go-autumn-2026/internal/http/position/create"
 	listpositionhttp "github.com/Rogach26/avito-go-autumn-2026/internal/http/position/list"
 	createhttp "github.com/Rogach26/avito-go-autumn-2026/internal/http/trip/create"
 	finishhttp "github.com/Rogach26/avito-go-autumn-2026/internal/http/trip/finish"
 	gethttp "github.com/Rogach26/avito-go-autumn-2026/internal/http/trip/get"
+	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/kafka"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/postgres"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/postgres/transaction"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/telemetry"
+	"github.com/Rogach26/avito-go-autumn-2026/internal/producer/tripevents"
+	processedcommandrepository "github.com/Rogach26/avito-go-autumn-2026/internal/repository/processedcommand"
 	triprepository "github.com/Rogach26/avito-go-autumn-2026/internal/repository/trip"
 	createposition "github.com/Rogach26/avito-go-autumn-2026/internal/usecase/position/create"
 	listposition "github.com/Rogach26/avito-go-autumn-2026/internal/usecase/position/list"
 	createusecase "github.com/Rogach26/avito-go-autumn-2026/internal/usecase/trip/create"
+	"github.com/Rogach26/avito-go-autumn-2026/internal/usecase/trip/createcommand"
 	finishusecase "github.com/Rogach26/avito-go-autumn-2026/internal/usecase/trip/finish"
 	getusecase "github.com/Rogach26/avito-go-autumn-2026/internal/usecase/trip/get"
 	positionworker "github.com/Rogach26/avito-go-autumn-2026/internal/worker/positions"
 )
 
 type Container struct {
-	server    *http.Server
-	pool      *pgxpool.Pool
-	push      *pushgateway.Client
-	positions *positionworker.WorkerPool
-	telemetry *telemetry.Telemetry
-	logger    *slog.Logger
+	httpServer *http.Server
+	grpcServer *grpcserver.Server
+	pool       *pgxpool.Pool
+	push       *pushgateway.Client
+	positions  *positionworker.WorkerPool
+	consumer   *tripcommands.Consumer
+	producer   *kafka.Producer
+	telemetry  *telemetry.Telemetry
+	logger     *slog.Logger
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -60,31 +76,50 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	repository := triprepository.NewRepository(pool, cfg.DatabaseQueryTimeout)
 	activeTrips, err := repository.CountActive(ctx)
 	if err != nil {
-		pool.Close()
-		return nil, errors.Join(err, telemetryProviders.Shutdown(ctx))
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
 	}
 
 	meter := telemetryProviders.MeterProvider().Meter(cfg.OTelServiceName)
 	tripMetrics, err := telemetry.NewTripMetrics(meter, activeTrips)
 	if err != nil {
-		pool.Close()
-		return nil, errors.Join(err, telemetryProviders.Shutdown(ctx))
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
 	}
 	httpMetrics, err := telemetry.NewHTTPMetrics(meter)
 	if err != nil {
-		pool.Close()
-		return nil, errors.Join(err, telemetryProviders.Shutdown(ctx))
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
 	}
 	positionMetrics, err := telemetry.NewPositionMetrics(meter)
 	if err != nil {
-		pool.Close()
-		return nil, errors.Join(err, telemetryProviders.Shutdown(ctx))
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
+	}
+	rpcMetrics, err := telemetry.NewRPCMetrics(meter)
+	if err != nil {
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
+	}
+	messagingMetrics, err := telemetry.NewMessagingMetrics(meter)
+	if err != nil {
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
 	}
 
-	pushClient, err := pushgateway.New(cfg.PushHTTPURL, cfg.PushRequestTimeout, telemetryProviders.TracerProvider())
+	brokerProducer, err := kafka.NewProducer(cfg.BrokerBrokers, cfg.BrokerRequestTimeout)
 	if err != nil {
-		pool.Close()
-		return nil, errors.Join(err, telemetryProviders.Shutdown(ctx))
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
+	}
+	eventProducer := tripevents.New(
+		brokerProducer,
+		messagingMetrics,
+		telemetryProviders.TracerProvider(),
+		cfg.TripEventsTopic,
+	)
+
+	pushClient, err := pushgateway.New(
+		cfg.PushGRPCAddr,
+		cfg.PushRequestTimeout,
+		telemetryProviders.TracerProvider(),
+		rpcMetrics,
+	)
+	if err != nil {
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, brokerProducer, nil)
 	}
 	positionWorker, err := positionworker.New(
 		repository,
@@ -99,19 +134,46 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		cfg.PositionQueueSize,
 	)
 	if err != nil {
-		pushClient.CloseIdleConnections()
-		pool.Close()
-		return nil, errors.Join(err, telemetryProviders.Shutdown(ctx))
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, brokerProducer, pushClient)
 	}
 
 	txManager := transaction.NewManager(pool, cfg.DatabaseQueryTimeout, logger)
 	createUseCase := createusecase.New(repository, txManager, tripMetrics, logger)
 	getUseCase := getusecase.New(repository)
-	finishUseCase := finishusecase.New(repository, txManager, tripMetrics, logger)
+	finishUseCase := finishusecase.New(repository, txManager, tripMetrics, eventProducer, logger)
 	createPositionUseCase := createposition.New(repository, txManager, positionMetrics, positionWorker)
 	listPositionUseCase := listposition.New(repository)
 
-	serverHandler := httpapi.NewServer(
+	processedCommandRepository := processedcommandrepository.NewRepository(pool, cfg.DatabaseQueryTimeout)
+	createCommandUseCase := createcommand.New(processedCommandRepository, createUseCase, txManager)
+	consumerLag := tripcommands.NewConsumerLag(messagingMetrics.SetConsumerLag)
+	consumerClient, err := kafka.NewConsumerClient(
+		cfg.BrokerBrokers,
+		cfg.ConsumerGroup,
+		cfg.TripCommandsTopic,
+		consumerLag.RemovePartitions,
+	)
+	if err != nil {
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, brokerProducer, pushClient)
+	}
+	commandHandler := tripcommands.NewHandler(
+		createCommandUseCase,
+		brokerProducer,
+		cfg.TripCommandsDLQTopic,
+		messagingMetrics,
+		logger,
+		telemetryProviders.TracerProvider(),
+	)
+	commandConsumer := tripcommands.NewConsumer(
+		consumerClient,
+		commandHandler,
+		consumerLag,
+		logger,
+		telemetryProviders.TracerProvider(),
+		cfg.BrokerRequestTimeout,
+	)
+
+	httpHandler := httpapi.NewServer(
 		createhttp.NewHandler(createUseCase, logger),
 		gethttp.NewHandler(getUseCase, logger),
 		finishhttp.NewHandler(finishUseCase, logger),
@@ -120,10 +182,10 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		pool,
 		cfg.DatabaseQueryTimeout,
 	)
-	server := &http.Server{
+	httpServer := &http.Server{
 		Addr: cfg.HTTPAddr,
 		Handler: httpapi.NewRouter(
-			serverHandler,
+			httpHandler,
 			logger,
 			telemetryProviders.TracerProvider(),
 			httpMetrics,
@@ -134,41 +196,130 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		IdleTimeout:       cfg.HTTPIdleTimeout,
 	}
 
+	grpcTripServer := grpctrip.NewServer(
+		grpccreate.NewHandler(createUseCase),
+		grpcget.NewHandler(getUseCase),
+		grpcfinish.NewHandler(finishUseCase),
+		grpcaddposition.NewHandler(createPositionUseCase),
+		grpclistpositions.NewHandler(listPositionUseCase),
+	)
+	grpcServer, err := grpcserver.NewServer(
+		cfg.GRPCAddr,
+		grpcTripServer,
+		logger,
+		telemetryProviders.TracerProvider(),
+		rpcMetrics,
+	)
+	if err != nil {
+		consumerClient.Close()
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, brokerProducer, pushClient)
+	}
+
 	return &Container{
-		server:    server,
-		pool:      pool,
-		push:      pushClient,
-		positions: positionWorker,
-		telemetry: telemetryProviders,
-		logger:    logger,
+		httpServer: httpServer,
+		grpcServer: grpcServer,
+		pool:       pool,
+		push:       pushClient,
+		positions:  positionWorker,
+		consumer:   commandConsumer,
+		producer:   brokerProducer,
+		telemetry:  telemetryProviders,
+		logger:     logger,
 	}, nil
+}
+
+func cleanupStartup(
+	ctx context.Context,
+	timeout time.Duration,
+	cause error,
+	pool *pgxpool.Pool,
+	telemetryProviders *telemetry.Telemetry,
+	producer *kafka.Producer,
+	pushClient *pushgateway.Client,
+) error {
+	closeContext, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+
+	var cleanupError error
+	if producer != nil {
+		cleanupError = errors.Join(cleanupError, producer.Close(closeContext))
+	}
+	if pushClient != nil {
+		cleanupError = errors.Join(cleanupError, pushClient.Close())
+	}
+	pool.Close()
+	return errors.Join(cause, cleanupError, telemetryProviders.Shutdown(closeContext))
 }
 
 func (c *Container) Start(ctx context.Context) {
 	c.positions.Start(ctx)
+	c.consumer.Start(ctx)
 }
 
 func (c *Container) Run() error {
-	c.logger.Info("service started", "http_addr", c.server.Addr)
-	err := c.server.ListenAndServe()
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return fmt.Errorf("serve HTTP: %w", err)
+	c.logger.Info(
+		"service started",
+		"http_addr", c.httpServer.Addr,
+		"grpc_addr", c.grpcServer.Address(),
+	)
+
+	serverErrors := make(chan error, 2)
+	go func() {
+		err := c.httpServer.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			err = nil
+		} else if err != nil {
+			err = fmt.Errorf("serve HTTP: %w", err)
+		}
+		serverErrors <- err
+	}()
+	go func() {
+		err := c.grpcServer.Run()
+		if err != nil {
+			err = fmt.Errorf("serve gRPC: %w", err)
+		}
+		serverErrors <- err
+	}()
+
+	return <-serverErrors
 }
 
 func (c *Container) Shutdown(ctx context.Context) error {
-	var shutdownError error
-	if err := c.server.Shutdown(ctx); err != nil {
-		shutdownError = fmt.Errorf("shutdown HTTP server: %w", err)
-		if closeErr := c.server.Close(); closeErr != nil {
-			shutdownError = errors.Join(shutdownError, fmt.Errorf("close HTTP server: %w", closeErr))
+	serverErrors := make(chan error, 2)
+	go func() {
+		var serverError error
+		if err := c.httpServer.Shutdown(ctx); err != nil {
+			serverError = fmt.Errorf("shutdown HTTP server: %w", err)
+			if closeErr := c.httpServer.Close(); closeErr != nil {
+				serverError = errors.Join(serverError, fmt.Errorf("close HTTP server: %w", closeErr))
+			}
 		}
+		serverErrors <- serverError
+	}()
+	go func() {
+		var serverError error
+		if err := c.grpcServer.GracefulStop(ctx); err != nil {
+			serverError = fmt.Errorf("shutdown gRPC server: %w", err)
+		}
+		serverErrors <- serverError
+	}()
+
+	var shutdownError error
+	for range 2 {
+		shutdownError = errors.Join(shutdownError, <-serverErrors)
+	}
+	if err := c.consumer.Shutdown(ctx); err != nil {
+		shutdownError = errors.Join(shutdownError, fmt.Errorf("shutdown trip command consumer: %w", err))
 	}
 	if err := c.positions.Shutdown(ctx); err != nil {
 		shutdownError = errors.Join(shutdownError, fmt.Errorf("shutdown position worker: %w", err))
 	}
-	c.push.CloseIdleConnections()
+	if err := c.producer.Close(ctx); err != nil {
+		shutdownError = errors.Join(shutdownError, fmt.Errorf("close Kafka producer: %w", err))
+	}
+	if err := c.push.Close(); err != nil {
+		shutdownError = errors.Join(shutdownError, fmt.Errorf("close Push Service client: %w", err))
+	}
 
 	poolClosed := make(chan struct{})
 	go func() {

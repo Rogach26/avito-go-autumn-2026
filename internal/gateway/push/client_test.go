@@ -1,96 +1,76 @@
 package push
 
 import (
-	"encoding/json"
-	"errors"
-	"io"
-	"net/http"
-	"strings"
+	"context"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/trace/noop"
+	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/Rogach26/avito-go-autumn-2026/internal/generated/push/v1"
 )
-
-type roundTripFunc func(request *http.Request) (*http.Response, error)
-
-func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
-	return f(request)
-}
 
 func TestClientRequestPosition(t *testing.T) {
 	t.Parallel()
 
+	ctrl := gomock.NewController(t)
+	service := NewMockPushServiceClient(ctrl)
+	var request *pushv1.SendPushRequest
+	service.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, received *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
+			request = received
+			return &pushv1.SendPushResponse{}, nil
+		},
+	)
+	client := &Client{client: service, timeout: time.Second}
 	driverID := uuid.New()
 	tripID := uuid.New()
-	client := newTestClient(t, roundTripFunc(func(request *http.Request) (*http.Response, error) {
-		if request.Method != http.MethodPost || request.URL.Path != "/api/v1/push" {
-			t.Errorf("unexpected request: %s %s", request.Method, request.URL.Path)
-		}
-		if request.Header.Get("Content-Type") != "application/json" {
-			t.Errorf("unexpected content type: %s", request.Header.Get("Content-Type"))
-		}
-
-		var body struct {
-			RequestID   string            `json:"request_id"`
-			RecipientID uuid.UUID         `json:"recipient_id"`
-			Kind        string            `json:"kind"`
-			Data        map[string]string `json:"data"`
-		}
-		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
-			t.Errorf("decode request: %v", err)
-		}
-		if body.RequestID == "" || body.RecipientID != driverID || body.Kind != "REQUEST_POSITION" || body.Data["trip_id"] != tripID.String() {
-			t.Errorf("unexpected request body: %+v", body)
-		}
-		return &http.Response{
-			StatusCode: http.StatusAccepted,
-			Body:       io.NopCloser(strings.NewReader("{}")),
-		}, nil
-	}))
 
 	if err := client.RequestPosition(t.Context(), driverID, tripID); err != nil {
 		t.Fatalf("request position: %v", err)
 	}
+	if request.GetRequestId() == "" ||
+		request.GetRecipientId() != driverID.String() ||
+		request.GetKind() != pushv1.PushKind_PUSH_KIND_REQUEST_POSITION ||
+		request.GetData()["trip_id"] != tripID.String() {
+		t.Fatalf("unexpected request: %+v", request)
+	}
 }
 
-func TestClientRequestPositionHTTPError(t *testing.T) {
+func TestClientRequestPositionStatus(t *testing.T) {
 	t.Parallel()
 
-	client := newTestClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return &http.Response{
-			StatusCode: http.StatusServiceUnavailable,
-			Body:       io.NopCloser(strings.NewReader("{}")),
-		}, nil
-	}))
+	ctrl := gomock.NewController(t)
+	service := NewMockPushServiceClient(ctrl)
+	service.EXPECT().SendPush(gomock.Any(), gomock.Any()).
+		Return(nil, status.Error(codes.Unavailable, "unavailable"))
+	client := &Client{client: service, timeout: time.Second}
 
 	err := client.RequestPosition(t.Context(), uuid.New(), uuid.New())
-	if err == nil || !strings.Contains(err.Error(), "server error: HTTP status 503") {
-		t.Fatalf("request position: got %v, want HTTP server error", err)
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("status code = %s, want %s", status.Code(err), codes.Unavailable)
 	}
 }
 
-func TestClientRequestPositionTransportError(t *testing.T) {
+func TestClientRequestPositionTimeout(t *testing.T) {
 	t.Parallel()
 
-	client := newTestClient(t, roundTripFunc(func(*http.Request) (*http.Response, error) {
-		return nil, errors.New("connection refused")
-	}))
+	ctrl := gomock.NewController(t)
+	service := NewMockPushServiceClient(ctrl)
+	service.EXPECT().SendPush(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ *pushv1.SendPushRequest, _ ...grpc.CallOption) (*pushv1.SendPushResponse, error) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		},
+	)
+	client := &Client{client: service, timeout: time.Millisecond}
 
 	err := client.RequestPosition(t.Context(), uuid.New(), uuid.New())
-	if err == nil || !strings.Contains(err.Error(), "send push request") {
-		t.Fatalf("request position: got %v, want transport error", err)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("status code = %s, want %s", status.Code(err), codes.DeadlineExceeded)
 	}
-}
-
-func newTestClient(t *testing.T, transport http.RoundTripper) *Client {
-	t.Helper()
-	client, err := New("http://push-service", time.Second, noop.NewTracerProvider())
-	if err != nil {
-		t.Fatalf("create client: %v", err)
-	}
-	client.client.Transport = transport
-	t.Cleanup(client.CloseIdleConnections)
-	return client
 }
