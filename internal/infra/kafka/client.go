@@ -28,7 +28,6 @@ func NewConsumerClient(
 	brokers []string,
 	group string,
 	topic string,
-	onPartitionsRemoved func(context.Context, *kgo.Client, map[string][]int32),
 ) (*kgo.Client, error) {
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
@@ -36,8 +35,6 @@ func NewConsumerClient(
 		kgo.ConsumeTopics(topic),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
-		kgo.OnPartitionsRevoked(onPartitionsRemoved),
-		kgo.OnPartitionsLost(onPartitionsRemoved),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create Kafka consumer: %w", err)

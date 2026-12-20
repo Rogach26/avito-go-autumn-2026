@@ -135,7 +135,7 @@ func TestConsumerSendsInvalidMessageToDLQAndProcessesNext(t *testing.T) {
 	dlq := NewMockdlqWriter(ctrl)
 	metrics := NewMockmetrics(ctrl)
 	handler := newTestHandler(creator, dlq, metrics)
-	consumer := newTestConsumer(client, handler, metrics)
+	consumer := newTestConsumer(client, handler)
 	invalid := &kgo.Record{
 		Topic: testCommandsTopic, Partition: 2, Offset: 17,
 		Key: []byte("driver"), Value: []byte("{"),
@@ -148,9 +148,8 @@ func TestConsumerSendsInvalidMessageToDLQAndProcessesNext(t *testing.T) {
 	partition := kgo.FetchTopicPartition{
 		Topic: invalid.Topic,
 		FetchPartition: kgo.FetchPartition{
-			Partition:     invalid.Partition,
-			HighWatermark: next.Offset + 1,
-			Records:       []*kgo.Record{invalid, next},
+			Partition: invalid.Partition,
+			Records:   []*kgo.Record{invalid, next},
 		},
 	}
 	var dlqMessage *kgo.Record
@@ -169,7 +168,6 @@ func TestConsumerSendsInvalidMessageToDLQAndProcessesNext(t *testing.T) {
 	metrics.EXPECT().PublishFinished(gomock.Any(), testDLQTopic, gomock.Any())
 	metrics.EXPECT().CommandConsumed(gomock.Any(), "dlq")
 	metrics.EXPECT().CommandConsumed(gomock.Any(), "ok")
-	metrics.EXPECT().SetConsumerLag(gomock.Any()).AnyTimes()
 
 	if failed := consumer.processPartition(t.Context(), t.Context(), partition); failed != nil {
 		t.Fatalf("partition stopped at offset %d", failed.Offset)

@@ -211,7 +211,7 @@ consume создают spans
 - `messaging.publish.duration`
 - `tripgo.events.published{event_type,result}`
 - `tripgo.commands.consumed{result}`
-- `tripgo.consumer.lag`
+- `tripgo.consumer.lag` — лаг consumer-группы в топике команд, запрашивается у брокера каждые 5 секунд
 
 В `http.route` записывается шаблон маршрута без UUID. Недоступность OTLP
 collector не мешает обработке HTTP-запросов. Адреса Jaeger и Grafana выводит

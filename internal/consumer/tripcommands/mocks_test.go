@@ -291,15 +291,3 @@ func (mr *MockmetricsMockRecorder) PublishFinished(ctx, destination, duration an
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishFinished", reflect.TypeOf((*Mockmetrics)(nil).PublishFinished), ctx, destination, duration)
 }
-
-// SetConsumerLag mocks base method.
-func (m *Mockmetrics) SetConsumerLag(value int64) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SetConsumerLag", value)
-}
-
-// SetConsumerLag indicates an expected call of SetConsumerLag.
-func (mr *MockmetricsMockRecorder) SetConsumerLag(value any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetConsumerLag", reflect.TypeOf((*Mockmetrics)(nil).SetConsumerLag), value)
-}

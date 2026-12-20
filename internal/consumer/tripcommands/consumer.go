@@ -17,7 +17,7 @@ import (
 type Consumer struct {
 	client         consumerClient
 	handler        recordHandler
-	lag            *ConsumerLag
+	reportLag      func(context.Context)
 	logger         *slog.Logger
 	tracer         trace.Tracer
 	requestTimeout time.Duration
@@ -30,7 +30,7 @@ type Consumer struct {
 func NewConsumer(
 	client consumerClient,
 	handler recordHandler,
-	lag *ConsumerLag,
+	reportLag func(context.Context),
 	logger *slog.Logger,
 	tracerProvider trace.TracerProvider,
 	requestTimeout time.Duration,
@@ -38,7 +38,7 @@ func NewConsumer(
 	return &Consumer{
 		client:         client,
 		handler:        handler,
-		lag:            lag,
+		reportLag:      reportLag,
 		logger:         logger,
 		tracer:         tracerProvider.Tracer("trip-service/consumer/tripcommands"),
 		requestTimeout: requestTimeout,
@@ -54,7 +54,13 @@ func (c *Consumer) Start(ctx context.Context) {
 	go func() {
 		defer processingCancel()
 		defer close(c.done)
+		lagDone := make(chan struct{})
+		go func() {
+			defer close(lagDone)
+			c.reportLag(pollContext)
+		}()
 		c.run(pollContext, processingContext)
+		<-lagDone
 	}()
 	c.logger.Info("trip command consumer started")
 }
@@ -115,7 +121,6 @@ func (c *Consumer) run(pollContext, processingContext context.Context) {
 }
 
 func (c *Consumer) processFetches(processingContext, pollContext context.Context, fetches kgo.Fetches) {
-	c.lag.fetched(pollContext, fetches)
 	var workers sync.WaitGroup
 	var failedMu sync.Mutex
 	failedOffsets := make(map[string]map[int32]kgo.EpochOffset)
@@ -198,7 +203,6 @@ func (c *Consumer) processPartition(
 			}
 			return record
 		}
-		c.lag.committed(record, partition.HighWatermark)
 		span.End()
 
 		select {

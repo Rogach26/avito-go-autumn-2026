@@ -38,6 +38,5 @@ type (
 	metrics interface {
 		CommandConsumed(ctx context.Context, result string)
 		PublishFinished(ctx context.Context, destination string, duration time.Duration)
-		SetConsumerLag(value int64)
 	}
 )

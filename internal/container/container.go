@@ -146,16 +146,22 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 
 	processedCommandRepository := processedcommandrepository.NewRepository(pool, cfg.DatabaseQueryTimeout)
 	createCommandUseCase := createcommand.New(processedCommandRepository, createUseCase, txManager)
-	consumerLag := tripcommands.NewConsumerLag(messagingMetrics.SetConsumerLag)
 	consumerClient, err := kafka.NewConsumerClient(
 		cfg.BrokerBrokers,
 		cfg.ConsumerGroup,
 		cfg.TripCommandsTopic,
-		consumerLag.RemovePartitions,
 	)
 	if err != nil {
 		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, brokerProducer, pushClient)
 	}
+	consumerLag := tripcommands.NewConsumerLag(
+		consumerClient,
+		cfg.ConsumerGroup,
+		cfg.TripCommandsTopic,
+		cfg.BrokerRequestTimeout,
+		messagingMetrics.SetConsumerLag,
+		logger,
+	)
 	commandHandler := tripcommands.NewHandler(
 		createCommandUseCase,
 		brokerProducer,
@@ -167,7 +173,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	commandConsumer := tripcommands.NewConsumer(
 		consumerClient,
 		commandHandler,
-		consumerLag,
+		consumerLag.Run,
 		logger,
 		telemetryProviders.TracerProvider(),
 		cfg.BrokerRequestTimeout,

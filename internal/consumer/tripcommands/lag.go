@@ -2,63 +2,91 @@ package tripcommands
 
 import (
 	"context"
-	"sync"
+	"fmt"
+	"log/slog"
+	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
+const consumerLagInterval = 5 * time.Second
+
 type ConsumerLag struct {
-	mu         sync.Mutex
-	partitions map[int32]int64
-	record     func(int64)
+	client         *kadm.Client
+	group          string
+	topic          string
+	requestTimeout time.Duration
+	record         func(int64)
+	logger         *slog.Logger
 }
 
-func NewConsumerLag(record func(int64)) *ConsumerLag {
-	return &ConsumerLag{partitions: make(map[int32]int64), record: record}
-}
-
-func (l *ConsumerLag) fetched(ctx context.Context, fetches kgo.Fetches) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if ctx.Err() != nil {
-		return
+func NewConsumerLag(
+	client *kgo.Client,
+	group string,
+	topic string,
+	requestTimeout time.Duration,
+	record func(int64),
+	logger *slog.Logger,
+) *ConsumerLag {
+	return &ConsumerLag{
+		client:         kadm.NewClient(client),
+		group:          group,
+		topic:          topic,
+		requestTimeout: requestTimeout,
+		record:         record,
+		logger:         logger,
 	}
+}
 
-	fetches.EachPartition(func(partition kgo.FetchTopicPartition) {
-		if partition.Err == nil && len(partition.Records) > 0 {
-			l.partitions[partition.Partition] = partition.HighWatermark - partition.Records[0].Offset
+func (l *ConsumerLag) Run(ctx context.Context) {
+	ticker := time.NewTicker(consumerLagInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 		}
-	})
-	l.publish()
-}
-
-func (l *ConsumerLag) committed(record *kgo.Record, highWatermark int64) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if _, exists := l.partitions[record.Partition]; exists {
-		l.partitions[record.Partition] = highWatermark - record.Offset - 1
-		l.publish()
-	}
-}
-
-func (l *ConsumerLag) RemovePartitions(_ context.Context, _ *kgo.Client, partitions map[string][]int32) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	for _, revoked := range partitions {
-		for _, partition := range revoked {
-			delete(l.partitions, partition)
+		lag, err := l.read(ctx)
+		if ctx.Err() != nil {
+			return
 		}
+		if err != nil {
+			l.logger.WarnContext(ctx, "read Kafka consumer lag", "group", l.group, "topic", l.topic, "error", err)
+			continue
+		}
+		l.record(lag)
 	}
-	l.publish()
 }
 
-func (l *ConsumerLag) publish() {
+func (l *ConsumerLag) read(ctx context.Context) (int64, error) {
+	requestContext, cancel := context.WithTimeout(ctx, l.requestTimeout)
+	defer cancel()
+
+	lags, err := l.client.Lag(requestContext, l.group)
+	if err != nil {
+		return 0, err
+	}
+	groupLag, ok := lags[l.group]
+	if !ok {
+		return 0, fmt.Errorf("group %q missing from lag response", l.group)
+	}
+	if err := groupLag.Error(); err != nil {
+		return 0, err
+	}
+	partitions := groupLag.Lag[l.topic]
+	if len(partitions) == 0 {
+		return 0, fmt.Errorf("topic %q missing from lag response", l.topic)
+	}
+
 	var total int64
-	for _, lag := range l.partitions {
-		total += lag
+	for partition, lag := range partitions {
+		if lag.Err != nil {
+			return 0, fmt.Errorf("partition %d: %w", partition, lag.Err)
+		}
+		total += lag.Lag
 	}
-	l.record(total)
+	return total, nil
 }

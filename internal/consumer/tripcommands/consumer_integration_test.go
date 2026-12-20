@@ -38,12 +38,11 @@ func (integrationMetrics) Created(context.Context)                 {}
 func (integrationMetrics) CommandConsumed(context.Context, string) {}
 func (integrationMetrics) PublishFinished(context.Context, string, time.Duration) {
 }
-func (integrationMetrics) SetConsumerLag(int64) {}
 
 func TestConsumerCreatesTripFromKafka(t *testing.T) {
 	databaseURL := requiredEnvironment(t, "DATABASE_URL")
 	brokers := splitBrokers(requiredEnvironment(t, "BROKER_BROKERS"))
-	topic, dlqTopic := createIntegrationTopics(t, brokers)
+	topic, dlqTopic := createIntegrationTopics(t, brokers, 1)
 
 	poolContext, poolCancel := context.WithTimeout(t.Context(), integrationTimeout)
 	pool, err := pgxpool.New(poolContext, databaseURL)
@@ -72,7 +71,6 @@ func TestConsumerCreatesTripFromKafka(t *testing.T) {
 		}
 	})
 
-	lag := tripcommands.NewConsumerLag(metrics.SetConsumerLag)
 	consumerClient, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup(topic),
@@ -80,8 +78,6 @@ func TestConsumerCreatesTripFromKafka(t *testing.T) {
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.DisableAutoCommit(),
 		kgo.BlockRebalanceOnPoll(),
-		kgo.OnPartitionsRevoked(lag.RemovePartitions),
-		kgo.OnPartitionsLost(lag.RemovePartitions),
 	)
 	if err != nil {
 		t.Fatalf("create Kafka consumer: %v", err)
@@ -111,7 +107,7 @@ func TestConsumerCreatesTripFromKafka(t *testing.T) {
 	consumer := tripcommands.NewConsumer(
 		consumerClient,
 		handler,
-		lag,
+		func(context.Context) {},
 		logger,
 		noop.NewTracerProvider(),
 		integrationTimeout,
@@ -164,7 +160,7 @@ func TestConsumerCreatesTripFromKafka(t *testing.T) {
 	}
 }
 
-func createIntegrationTopics(t *testing.T, brokers []string) (string, string) {
+func createIntegrationTopics(t *testing.T, brokers []string, partitions int32) (string, string) {
 	t.Helper()
 	client, err := kgo.NewClient(kgo.SeedBrokers(brokers...))
 	if err != nil {
@@ -196,7 +192,7 @@ func createIntegrationTopics(t *testing.T, brokers []string) (string, string) {
 	defer cancel()
 	request := kmsg.NewPtrCreateTopicsRequest()
 	request.Topics = []kmsg.CreateTopicsRequestTopic{
-		{Topic: topic, NumPartitions: 1, ReplicationFactor: 1},
+		{Topic: topic, NumPartitions: partitions, ReplicationFactor: 1},
 		{Topic: dlqTopic, NumPartitions: 1, ReplicationFactor: 1},
 	}
 	response, err := request.RequestWith(ctx, client)
