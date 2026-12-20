@@ -2,6 +2,7 @@ package trip_test
 
 import (
 	"errors"
+	"math"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ func TestNewValidation(t *testing.T) {
 	}{
 		{name: "empty user", userID: uuid.Nil, startPoint: validStartPoint, price: 100, field: "user_id"},
 		{name: "invalid latitude", userID: validUserID, startPoint: tripdomain.Coordinates{Latitude: 91, Longitude: 30.3}, price: 100, field: "start_point.latitude"},
+		{name: "NaN latitude", userID: validUserID, startPoint: tripdomain.Coordinates{Latitude: math.NaN(), Longitude: 30.3}, price: 100, field: "start_point.latitude"},
+		{name: "NaN longitude", userID: validUserID, startPoint: tripdomain.Coordinates{Latitude: 59.9, Longitude: math.NaN()}, price: 100, field: "start_point.longitude"},
 		{name: "negative price", userID: validUserID, startPoint: validStartPoint, price: -1, field: "price"},
 	}
 

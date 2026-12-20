@@ -16,11 +16,24 @@ type UseCase struct {
 	repository tripRepository
 	txManager  txManager
 	metrics    tripMetrics
+	publisher  tripEventPublisher
 	logger     *slog.Logger
 }
 
-func New(repository tripRepository, txManager txManager, metrics tripMetrics, logger *slog.Logger) *UseCase {
-	return &UseCase{repository: repository, txManager: txManager, metrics: metrics, logger: logger}
+func New(
+	repository tripRepository,
+	txManager txManager,
+	metrics tripMetrics,
+	publisher tripEventPublisher,
+	logger *slog.Logger,
+) *UseCase {
+	return &UseCase{
+		repository: repository,
+		txManager:  txManager,
+		metrics:    metrics,
+		publisher:  publisher,
+		logger:     logger,
+	}
 }
 
 func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error) {
@@ -57,6 +70,9 @@ func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error)
 		return model.Trip{}, fmt.Errorf("finish trip: %w", err)
 	}
 
+	if err := u.publisher.Publish(ctx, completed); err != nil {
+		u.logger.ErrorContext(ctx, "publish trip completed event", "trip_id", completed.ID, "error", err)
+	}
 	u.metrics.Completed(ctx)
 	u.logger.InfoContext(ctx, "trip completed", "trip_id", completed.ID)
 	return completed, nil

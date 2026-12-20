@@ -19,6 +19,11 @@ type Manager struct {
 
 type contextKey struct{}
 
+type transactionState struct {
+	tx          pgx.Tx
+	afterCommit []func()
+}
+
 func NewManager(pool *pgxpool.Pool, queryTimeout time.Duration, logger *slog.Logger) *Manager {
 	return &Manager{pool: pool, queryTimeout: queryTimeout, logger: logger}
 }
@@ -48,7 +53,8 @@ func (m *Manager) Do(ctx context.Context, fn func(ctx context.Context) error) er
 		}
 	}()
 
-	txContext := context.WithValue(ctx, contextKey{}, dbTx)
+	state := &transactionState{tx: dbTx}
+	txContext := context.WithValue(ctx, contextKey{}, state)
 	if err := fn(txContext); err != nil {
 		return err
 	}
@@ -61,10 +67,25 @@ func (m *Manager) Do(ctx context.Context, fn func(ctx context.Context) error) er
 	}
 
 	committed = true
+	for _, callback := range state.afterCommit {
+		callback()
+	}
 	return nil
 }
 
+func (m *Manager) AfterCommit(ctx context.Context, callback func()) {
+	state, ok := ctx.Value(contextKey{}).(*transactionState)
+	if !ok {
+		callback()
+		return
+	}
+	state.afterCommit = append(state.afterCommit, callback)
+}
+
 func FromContext(ctx context.Context) (pgx.Tx, bool) {
-	dbTx, ok := ctx.Value(contextKey{}).(pgx.Tx)
-	return dbTx, ok
+	state, ok := ctx.Value(contextKey{}).(*transactionState)
+	if !ok {
+		return nil, false
+	}
+	return state.tx, true
 }

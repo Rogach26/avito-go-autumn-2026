@@ -61,7 +61,9 @@ func (u *UseCase) Execute(ctx context.Context, request model.CreateTripRequest) 
 		return model.Trip{}, fmt.Errorf("create trip: %w", err)
 	}
 
-	u.metrics.Created(ctx)
-	u.logger.InfoContext(ctx, "trip created", "trip_id", trip.ID)
+	u.txManager.AfterCommit(ctx, func() {
+		u.metrics.Created(ctx)
+		u.logger.InfoContext(ctx, "trip created", "trip_id", trip.ID)
+	})
 	return trip, nil
 }
