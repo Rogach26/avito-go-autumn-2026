@@ -49,8 +49,10 @@ func TestUseCaseExecute(t *testing.T) {
 	)
 	repository.EXPECT().AppendStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
 	metrics.EXPECT().Created(gomock.Any())
+	cache := NewMocktripCache(controller)
+	cache.EXPECT().Invalidate(gomock.Any())
 
-	result, err := create.New(repository, txManager, metrics, logger).Execute(context.Background(), request)
+	result, err := create.New(repository, txManager, metrics, logger, cache).Execute(t.Context(), request)
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -80,7 +82,7 @@ func TestUseCaseExecuteDriverBusy(t *testing.T) {
 	)
 	repository.EXPECT().Save(gomock.Any(), gomock.Any()).Return(tripdomain.ErrDriverBusy)
 
-	_, err := create.New(repository, txManager, metrics, logger).Execute(context.Background(), request)
+	_, err := create.New(repository, txManager, metrics, logger, NewMocktripCache(controller)).Execute(t.Context(), request)
 	if !errors.Is(err, tripdomain.ErrDriverBusy) {
 		t.Fatalf("expected ErrDriverBusy, got %v", err)
 	}
@@ -115,7 +117,9 @@ func TestUseCaseDefersCreatedSideEffectsUntilCommit(t *testing.T) {
 	metricCalled := false
 	metrics.EXPECT().Created(gomock.Any()).Do(func(context.Context) { metricCalled = true })
 
-	if _, err := create.New(repository, txManager, metrics, logger).Execute(t.Context(), request); err != nil {
+	cache := NewMocktripCache(controller)
+	result, err := create.New(repository, txManager, metrics, logger, cache).Execute(t.Context(), request)
+	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
 	if afterCommit == nil {
@@ -125,6 +129,7 @@ func TestUseCaseDefersCreatedSideEffectsUntilCommit(t *testing.T) {
 		t.Fatal("created side effects ran before commit")
 	}
 
+	cache.EXPECT().Invalidate(result.ID)
 	afterCommit()
 	if !metricCalled {
 		t.Fatal("created metric did not run after commit")

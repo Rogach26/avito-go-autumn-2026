@@ -25,3 +25,7 @@ type positionMetrics interface {
 type positionQueue interface {
 	Cancel(id uuid.UUID)
 }
+
+type tripCache interface {
+	Invalidate(id uuid.UUID)
+}

@@ -37,10 +37,14 @@ func TestUseCaseExecute(t *testing.T) {
 	repository.EXPECT().Get(gomock.Any(), current.ID).Return(current, nil)
 	repository.EXPECT().Complete(gomock.Any(), current.ID, gomock.Any()).Return(completed, nil)
 	repository.EXPECT().AppendStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
-	publisher.EXPECT().Publish(gomock.Any(), completed).Return(nil)
+	cache := NewMocktripCache(controller)
+	gomock.InOrder(
+		cache.EXPECT().Invalidate(current.ID),
+		publisher.EXPECT().Publish(gomock.Any(), completed).Return(nil),
+	)
 	metrics.EXPECT().Completed(gomock.Any())
 
-	result, err := finish.New(repository, txManager, metrics, publisher, logger).Execute(context.Background(), current.ID)
+	result, err := finish.New(repository, txManager, metrics, publisher, logger, cache).Execute(t.Context(), current.ID)
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}
@@ -68,7 +72,8 @@ func TestUseCaseExecuteCompleted(t *testing.T) {
 	)
 	repository.EXPECT().Get(gomock.Any(), current.ID).Return(current, nil)
 
-	_, err := finish.New(repository, txManager, metrics, publisher, logger).Execute(context.Background(), current.ID)
+	cache := NewMocktripCache(controller)
+	_, err := finish.New(repository, txManager, metrics, publisher, logger, cache).Execute(t.Context(), current.ID)
 	if !errors.Is(err, tripdomain.ErrTripCompleted) {
 		t.Fatalf("expected ErrTripCompleted, got %v", err)
 	}
@@ -95,10 +100,12 @@ func TestUseCaseExecuteIgnoresPublishError(t *testing.T) {
 	repository.EXPECT().Get(gomock.Any(), current.ID).Return(current, nil)
 	repository.EXPECT().Complete(gomock.Any(), current.ID, gomock.Any()).Return(completed, nil)
 	repository.EXPECT().AppendStatusHistory(gomock.Any(), gomock.Any()).Return(nil)
+	cache := NewMocktripCache(controller)
+	cache.EXPECT().Invalidate(current.ID)
 	publisher.EXPECT().Publish(gomock.Any(), completed).Return(errors.New("broker unavailable"))
 	metrics.EXPECT().Completed(gomock.Any())
 
-	result, err := finish.New(repository, txManager, metrics, publisher, logger).Execute(context.Background(), current.ID)
+	result, err := finish.New(repository, txManager, metrics, publisher, logger, cache).Execute(t.Context(), current.ID)
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}

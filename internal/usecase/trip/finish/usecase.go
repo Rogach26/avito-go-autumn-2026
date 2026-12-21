@@ -18,6 +18,7 @@ type UseCase struct {
 	metrics    tripMetrics
 	publisher  tripEventPublisher
 	logger     *slog.Logger
+	cache      tripCache
 }
 
 func New(
@@ -26,6 +27,7 @@ func New(
 	metrics tripMetrics,
 	publisher tripEventPublisher,
 	logger *slog.Logger,
+	cache tripCache,
 ) *UseCase {
 	return &UseCase{
 		repository: repository,
@@ -33,6 +35,7 @@ func New(
 		metrics:    metrics,
 		publisher:  publisher,
 		logger:     logger,
+		cache:      cache,
 	}
 }
 
@@ -70,6 +73,7 @@ func (u *UseCase) Execute(ctx context.Context, id uuid.UUID) (model.Trip, error)
 		return model.Trip{}, fmt.Errorf("finish trip: %w", err)
 	}
 
+	u.cache.Invalidate(id)
 	if err := u.publisher.Publish(ctx, completed); err != nil {
 		u.logger.ErrorContext(ctx, "publish trip completed event", "trip_id", completed.ID, "error", err)
 	}

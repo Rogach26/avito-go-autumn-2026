@@ -29,4 +29,8 @@ type (
 	tripEventPublisher interface {
 		Publish(ctx context.Context, trip model.Trip) error
 	}
+
+	tripCache interface {
+		Invalidate(id uuid.UUID)
+	}
 )

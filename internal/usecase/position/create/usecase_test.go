@@ -45,8 +45,10 @@ func TestUseCaseExecute(t *testing.T) {
 	)
 	metrics.EXPECT().Saved(gomock.Any())
 	queue.EXPECT().Cancel(request.TripID)
+	cache := NewMocktripCache(controller)
+	cache.EXPECT().Invalidate(request.TripID)
 
-	result, err := create.New(repository, txManager, metrics, queue).Execute(t.Context(), request)
+	result, err := create.New(repository, txManager, metrics, queue, cache).Execute(t.Context(), request)
 	if err != nil {
 		t.Fatalf("execute: %v", err)
 	}

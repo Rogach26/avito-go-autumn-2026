@@ -1,4 +1,4 @@
-# TripGo — лабораторная работа 4
+# TripGo — лабораторная работа 5
 
 Сервис для создания, получения и завершения поездок, сохранения координат и
 получения маршрута по HTTP и gRPC. Данные хранятся в PostgreSQL, миграции
@@ -148,7 +148,7 @@ Go-код сгенерирован с `protoc 34.1`. Версии `protoc-gen-go
 - `internal/gateway/push` — gRPC-клиент Push Service
 - `internal/producer/tripevents` — публикация событий о завершении поездки
 - `internal/consumer/tripcommands` — обработка команд и отправка в DLQ
-- `internal/infra` — пул, транзакции и OpenTelemetry
+- `internal/infra` — пул, транзакции, Kafka, OpenTelemetry, retry, лимитер и кеш
 - `internal/container` — создание и связывание зависимостей
 - `cmd/trip-service` — конфигурация и жизненный цикл процесса
 
@@ -182,8 +182,8 @@ rollback транзакции проверяются на PostgreSQL из `tripg
 выполнения. gRPC-обработчики проверяют успешные ответы и маппинг ошибок,
 producer — ключ, заголовки и тело события, consumer — обычную, повторную и
 битую команды. `make test` выводит покрытие domain/usecase, которое должно быть
-не ниже 50%. Worker pool проверяется с управляемым ticker, `-race` и `goleak`,
-без `time.Sleep`
+не ниже 50%. Worker pool проверяется с управляемым ticker, задержки и TTL —
+с виртуальным временем `testing/synctest`. Утечки горутин проверяет `goleak`.
 
 ## Наблюдаемость
 
@@ -212,6 +212,11 @@ consume создают spans
 - `tripgo.events.published{event_type,result}`
 - `tripgo.commands.consumed{result}`
 - `tripgo.consumer.lag` — лаг consumer-группы в топике команд, запрашивается у брокера каждые 5 секунд
+- `tripgo.retry.attempts{operation,outcome}` — повторы, успехи и исчерпание попыток или бюджета
+- `tripgo.ratelimit.decisions{operation,result}` — разрешённые и отклонённые попытки Push
+- `tripgo.cache.requests{result}` — попадания и промахи
+- `tripgo.cache.size` — число записей в кеше
+- `tripgo.cache.evictions{reason}` — вытеснения по времени жизни или размеру
 
 В `http.route` записывается шаблон маршрута без UUID. Недоступность OTLP
 collector не мешает обработке HTTP-запросов. Адреса Jaeger и Grafana выводит
@@ -235,6 +240,38 @@ Scanner раз в `POSITION_CHECK_INTERVAL` одним SQL-запросом вы
 `tripgo.stale_checks{result="dropped"}`.
 Поездка снова попадёт в выборку на следующем тике, если координата так и не
 пришла
+
+## Устойчивость
+
+Для вызова Push и публикации в Kafka (события и DLQ) сервис по умолчанию делает
+до трёх попыток. Базовая пауза начинается со 100 мс и удваивается. Сервис
+добавляет разброс ±20% и ограничивает задержку двумя секундами. Общий таймаут
+включает паузы. У всех попыток один дедлайн. Если первая попытка заняла всё
+отведённое время, повторов не будет.
+
+- Запрос к Push повторяется при `UNAVAILABLE`, `DEADLINE_EXCEEDED` и `RESOURCE_EXHAUSTED`.
+  При `RESOURCE_EXHAUSTED` приоритет имеет задержка из `Retry-After` в метаданных gRPC.
+  При `INVALID_ARGUMENT` повторов нет.
+- Публикация в Kafka повторяется при временных ошибках брокера, таймаутах и обрывах связи.
+  Если отмена одной записи прервала отправку всей пачки, сервис повторяет
+  только публикации с ещё активным контекстом.
+  Ошибки авторизации и превышение размера сообщения завершают публикацию.
+
+Все воркеры используют общий token bucket. Каждая попытка Push расходует один
+токен. Запас до `PUSH_RATE_LIMIT_BURST` пополняется со скоростью `PUSH_RATE_LIMIT_RPS`.
+Без токена воркер сразу отклоняет задачу, чтобы не задерживать очередь.
+Поездку без свежих координат сканер снова найдёт на следующем тике.
+
+## Кеш поездок (вариант B)
+
+HTTP GET поездки и gRPC `GetTrip` используют общий кеш. Хеш UUID определяет шард
+со своим мьютексом и списком LRU. Ёмкость распределена между шардами.
+Срок жизни проверяется при чтении и фоновой очистке раз в `CACHE_TTL`.
+
+При одновременных промахах по одному ID в PostgreSQL уходит один запрос.
+После коммита создания поездки (включая Kafka), завершения или сохранения
+координаты кеш сбрасывается по ID. Начатое до сброса чтение не может вернуть
+старую версию в кеш.
 
 ## Kafka
 
@@ -289,15 +326,25 @@ Consumer работает в группе `trip-service`. Партиции об�
 | `POSITION_QUEUE_SIZE` | `100` | ёмкость очереди задач |
 | `PUSH_HTTP_URL` | `http://localhost:8090` | HTTP-адрес заглушки |
 | `PUSH_ADMIN_URL` | `http://localhost:8091` | admin API заглушки для ручной проверки |
-| `PUSH_REQUEST_TIMEOUT` | `1s` | таймаут одного запроса координаты |
+| `PUSH_REQUEST_TIMEOUT` | `1s` | общий бюджет задачи запроса координаты |
 | `GRPC_ADDR` | `:9091` | адрес gRPC-сервера |
 | `PUSH_GRPC_ADDR` | `localhost:9095` | gRPC-адрес Push Service |
 | `BROKER_BROKERS` | `localhost:19092` | адреса брокеров через запятую |
-| `BROKER_REQUEST_TIMEOUT` | `3s` | таймаут запроса публикации или commit к Kafka |
+| `BROKER_REQUEST_TIMEOUT` | `3s` | бюджет публикации с повторами или таймаут обращения к Kafka |
 | `TRIP_EVENTS_TOPIC` | `trip.events.v1` | топик событий поездок |
 | `TRIP_COMMANDS_TOPIC` | `trip.commands.v1` | топик команд поездок |
 | `TRIP_COMMANDS_DLQ_TOPIC` | `trip.commands.v1.dlq` | DLQ команд |
 | `CONSUMER_GROUP` | `trip-service` | consumer group |
+| `PUSH_RETRY_MAX_ATTEMPTS` | `3` | максимум попыток Push или Kafka, включая первую |
+| `PUSH_BACKOFF_INITIAL` | `100ms` | базовая пауза перед первым повтором |
+| `PUSH_BACKOFF_MAX` | `2s` | верхняя граница вычисленной паузы |
+| `PUSH_BACKOFF_MULTIPLIER` | `2.0` | множитель пауз, больше 1 |
+| `PUSH_BACKOFF_JITTER` | `0.2` | относительный разброс в диапазоне (0, 1] |
+| `PUSH_RATE_LIMIT_RPS` | `20` | скорость пополнения запаса токенов Push |
+| `PUSH_RATE_LIMIT_BURST` | `40` | ёмкость лимитера Push |
+| `CACHE_TTL` | `30s` | срок жизни записи |
+| `CACHE_MAX_ENTRIES` | `10000` | общая ёмкость кеша |
+| `CACHE_SHARDS` | `16` | число шардов, не больше `CACHE_MAX_ENTRIES` |
 
 ## Проверка
 

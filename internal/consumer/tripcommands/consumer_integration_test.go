@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -24,6 +23,7 @@ import (
 	"github.com/Rogach26/avito-go-autumn-2026/internal/consumer/tripcommands"
 	infraKafka "github.com/Rogach26/avito-go-autumn-2026/internal/infra/kafka"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/postgres/transaction"
+	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/retry"
 	processedcommand "github.com/Rogach26/avito-go-autumn-2026/internal/repository/processedcommand"
 	triprepository "github.com/Rogach26/avito-go-autumn-2026/internal/repository/trip"
 	createusecase "github.com/Rogach26/avito-go-autumn-2026/internal/usecase/trip/create"
@@ -34,9 +34,16 @@ const integrationTimeout = 10 * time.Second
 
 type integrationMetrics struct{}
 
-func (integrationMetrics) Created(context.Context)                 {}
-func (integrationMetrics) CommandConsumed(context.Context, string) {}
+func (integrationMetrics) Created(context.Context)                      {}
+func (integrationMetrics) CommandConsumed(context.Context, string)      {}
+func (integrationMetrics) RetryAttempt(context.Context, string, string) {}
 func (integrationMetrics) PublishFinished(context.Context, string, time.Duration) {
+}
+
+type invalidations chan uuid.UUID
+
+func (ids invalidations) Invalidate(id uuid.UUID) {
+	ids <- id
 }
 
 func TestConsumerCreatesTripFromKafka(t *testing.T) {
@@ -56,7 +63,8 @@ func TestConsumerCreatesTripFromKafka(t *testing.T) {
 	metrics := integrationMetrics{}
 	tripRepository := triprepository.NewRepository(pool, 3*time.Second)
 	txManager := transaction.NewManager(pool, 3*time.Second, logger)
-	createTrip := createusecase.New(tripRepository, txManager, metrics, logger)
+	invalidated := make(invalidations, 1)
+	createTrip := createusecase.New(tripRepository, txManager, metrics, logger, invalidated)
 	commandRepository := processedcommand.NewRepository(pool, 3*time.Second)
 	createCommand := createcommand.New(commandRepository, createTrip, txManager)
 
@@ -83,7 +91,8 @@ func TestConsumerCreatesTripFromKafka(t *testing.T) {
 		t.Fatalf("create Kafka consumer: %v", err)
 	}
 
-	producer, err := infraKafka.NewProducer(brokers, integrationTimeout)
+	retrier := retry.New(retry.Policy{MaxAttempts: 1}, logger, metrics)
+	producer, err := infraKafka.NewProducer(brokers, integrationTimeout, retrier)
 	if err != nil {
 		consumerClient.Close()
 		t.Fatalf("create Kafka producer: %v", err)
@@ -150,7 +159,16 @@ func TestConsumerCreatesTripFromKafka(t *testing.T) {
 		t.Fatalf("publish command: %v", err)
 	}
 
-	tripID := waitForProcessedCommand(t, pool, commandID)
+	var tripID uuid.UUID
+	select {
+	case tripID = <-invalidated:
+	case <-time.After(integrationTimeout):
+		t.Fatal("Kafka creation did not invalidate trip cache")
+	}
+	savedID, found, err := commandRepository.Find(t.Context(), commandID)
+	if err != nil || !found || savedID != tripID {
+		t.Fatalf("processed command: trip %s, found %t, error %v, invalidated %s", savedID, found, err, tripID)
+	}
 	trip, err := tripRepository.Get(t.Context(), tripID)
 	if err != nil {
 		t.Fatalf("get created trip: %v", err)
@@ -205,35 +223,6 @@ func createIntegrationTopics(t *testing.T, brokers []string, partitions int32) (
 		}
 	}
 	return topic, dlqTopic
-}
-
-func waitForProcessedCommand(t *testing.T, pool *pgxpool.Pool, commandID uuid.UUID) uuid.UUID {
-	t.Helper()
-	deadline := time.NewTimer(integrationTimeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		var tripID uuid.UUID
-		err := pool.QueryRow(
-			t.Context(),
-			"SELECT trip_id FROM processed_commands WHERE command_id = $1",
-			commandID,
-		).Scan(&tripID)
-		if err == nil {
-			return tripID
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("find processed command: %v", err)
-		}
-
-		select {
-		case <-deadline.C:
-			t.Fatal("command was not processed")
-		case <-ticker.C:
-		}
-	}
 }
 
 func requiredEnvironment(t *testing.T, name string) string {

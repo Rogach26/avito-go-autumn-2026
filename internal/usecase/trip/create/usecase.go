@@ -18,10 +18,11 @@ type UseCase struct {
 	txManager  txManager
 	metrics    tripMetrics
 	logger     *slog.Logger
+	cache      tripCache
 }
 
-func New(repository tripRepository, txManager txManager, metrics tripMetrics, logger *slog.Logger) *UseCase {
-	return &UseCase{repository: repository, txManager: txManager, metrics: metrics, logger: logger}
+func New(repository tripRepository, txManager txManager, metrics tripMetrics, logger *slog.Logger, cache tripCache) *UseCase {
+	return &UseCase{repository: repository, txManager: txManager, metrics: metrics, logger: logger, cache: cache}
 }
 
 func (u *UseCase) Execute(ctx context.Context, request model.CreateTripRequest) (model.Trip, error) {
@@ -62,6 +63,7 @@ func (u *UseCase) Execute(ctx context.Context, request model.CreateTripRequest) 
 	}
 
 	u.txManager.AfterCommit(ctx, func() {
+		u.cache.Invalidate(trip.ID)
 		u.metrics.Created(ctx)
 		u.logger.InfoContext(ctx, "trip created", "trip_id", trip.ID)
 	})
