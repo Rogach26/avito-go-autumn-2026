@@ -14,10 +14,11 @@ type UseCase struct {
 	txManager  txManager
 	metrics    positionMetrics
 	queue      positionQueue
+	cache      tripCache
 }
 
-func New(repository tripRepository, txManager txManager, metrics positionMetrics, queue positionQueue) *UseCase {
-	return &UseCase{repository: repository, txManager: txManager, metrics: metrics, queue: queue}
+func New(repository tripRepository, txManager txManager, metrics positionMetrics, queue positionQueue, cache tripCache) *UseCase {
+	return &UseCase{repository: repository, txManager: txManager, metrics: metrics, queue: queue, cache: cache}
 }
 
 func (u *UseCase) Execute(ctx context.Context, request model.CreateTripPositionRequest) (model.TripPosition, error) {
@@ -52,6 +53,7 @@ func (u *UseCase) Execute(ctx context.Context, request model.CreateTripPositionR
 		return model.TripPosition{}, fmt.Errorf("create trip position: %w", err)
 	}
 
+	u.cache.Invalidate(request.TripID)
 	u.queue.Cancel(request.TripID)
 	u.metrics.Saved(ctx)
 	return saved, nil

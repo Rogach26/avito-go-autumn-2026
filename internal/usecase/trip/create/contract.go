@@ -3,6 +3,8 @@ package create
 import (
 	"context"
 
+	"github.com/google/uuid"
+
 	"github.com/Rogach26/avito-go-autumn-2026/internal/model"
 )
 
@@ -21,5 +23,9 @@ type (
 
 	tripMetrics interface {
 		Created(ctx context.Context)
+	}
+
+	tripCache interface {
+		Invalidate(id uuid.UUID)
 	}
 )

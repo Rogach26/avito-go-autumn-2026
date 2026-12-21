@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -42,6 +43,16 @@ type Config struct {
 	TripCommandsTopic       string
 	TripCommandsDLQTopic    string
 	ConsumerGroup           string
+	PushRetryMaxAttempts    int
+	PushBackoffInitial      time.Duration
+	PushBackoffMax          time.Duration
+	PushBackoffMultiplier   float64
+	PushBackoffJitter       float64
+	PushRateLimitRPS        int
+	PushRateLimitBurst      int
+	CacheTTL                time.Duration
+	CacheMaxEntries         int
+	CacheShards             int
 }
 
 type grpcAndKafkaConfig struct {
@@ -160,16 +171,12 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	pushHTTPURL := strings.TrimSpace(os.Getenv("PUSH_HTTP_URL"))
-	pushRequestTimeout, err := readDurationEnv("PUSH_REQUEST_TIMEOUT")
-	if err != nil {
-		return Config{}, err
-	}
 	grpcAndKafka, err := loadGRPCAndKafkaConfig()
 	if err != nil {
 		return Config{}, err
 	}
 
-	return Config{
+	cfg := Config{
 		HTTPAddr:                httpAddr,
 		LogLevel:                logLevel,
 		ShutdownTimeout:         shutdownTimeout,
@@ -193,7 +200,6 @@ func Load() (Config, error) {
 		PositionWorkers:         positionWorkers,
 		PositionQueueSize:       positionQueueSize,
 		PushHTTPURL:             pushHTTPURL,
-		PushRequestTimeout:      pushRequestTimeout,
 		GRPCAddr:                grpcAndKafka.grpcAddr,
 		PushGRPCAddr:            grpcAndKafka.pushGRPCAddr,
 		BrokerBrokers:           grpcAndKafka.brokerBrokers,
@@ -202,7 +208,11 @@ func Load() (Config, error) {
 		TripCommandsTopic:       grpcAndKafka.tripCommandsTopic,
 		TripCommandsDLQTopic:    grpcAndKafka.tripCommandsDLQ,
 		ConsumerGroup:           grpcAndKafka.consumerGroup,
-	}, nil
+	}
+	if err := cfg.loadResilienceAndCache(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
 }
 
 func loadGRPCAndKafkaConfig() (grpcAndKafkaConfig, error) {
@@ -249,6 +259,56 @@ func loadGRPCAndKafkaConfig() (grpcAndKafkaConfig, error) {
 		tripCommandsDLQ:      tripCommandsDLQ,
 		consumerGroup:        consumerGroup,
 	}, nil
+}
+
+func (c *Config) loadResilienceAndCache() error {
+	var err error
+	if c.PushRequestTimeout, err = readDurationEnv("PUSH_REQUEST_TIMEOUT"); err != nil {
+		return err
+	}
+	if c.PushRetryMaxAttempts, err = readPositiveIntEnv("PUSH_RETRY_MAX_ATTEMPTS"); err != nil {
+		return err
+	}
+	if c.PushBackoffInitial, err = readDurationEnv("PUSH_BACKOFF_INITIAL"); err != nil {
+		return err
+	}
+	if c.PushBackoffMax, err = readDurationEnv("PUSH_BACKOFF_MAX"); err != nil {
+		return err
+	}
+	if c.PushBackoffMax < c.PushBackoffInitial {
+		return fmt.Errorf("PUSH_BACKOFF_MAX must be at least PUSH_BACKOFF_INITIAL")
+	}
+	if c.PushBackoffMultiplier, err = readFloatEnv("PUSH_BACKOFF_MULTIPLIER"); err != nil {
+		return err
+	}
+	if c.PushBackoffMultiplier <= 1 {
+		return fmt.Errorf("PUSH_BACKOFF_MULTIPLIER must be greater than one")
+	}
+	if c.PushBackoffJitter, err = readFloatEnv("PUSH_BACKOFF_JITTER"); err != nil {
+		return err
+	}
+	if c.PushBackoffJitter <= 0 || c.PushBackoffJitter > 1 {
+		return fmt.Errorf("PUSH_BACKOFF_JITTER must be in (0, 1]")
+	}
+	if c.PushRateLimitRPS, err = readPositiveIntEnv("PUSH_RATE_LIMIT_RPS"); err != nil {
+		return err
+	}
+	if c.PushRateLimitBurst, err = readPositiveIntEnv("PUSH_RATE_LIMIT_BURST"); err != nil {
+		return err
+	}
+	if c.CacheTTL, err = readDurationEnv("CACHE_TTL"); err != nil {
+		return err
+	}
+	if c.CacheMaxEntries, err = readPositiveIntEnv("CACHE_MAX_ENTRIES"); err != nil {
+		return err
+	}
+	if c.CacheShards, err = readPositiveIntEnv("CACHE_SHARDS"); err != nil {
+		return err
+	}
+	if c.CacheShards > c.CacheMaxEntries {
+		return fmt.Errorf("CACHE_SHARDS must not exceed CACHE_MAX_ENTRIES")
+	}
+	return nil
 }
 
 func readRequiredStringEnv(name string) (string, error) {
@@ -316,6 +376,21 @@ func readPositiveIntEnv(name string) (int, error) {
 	}
 	if parsed <= 0 {
 		return 0, fmt.Errorf("%s must be greater than zero", name)
+	}
+	return parsed, nil
+}
+
+func readFloatEnv(name string) (float64, error) {
+	value, err := readRequiredStringEnv(name)
+	if err != nil {
+		return 0, err
+	}
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s: %w", name, err)
+	}
+	if math.IsNaN(parsed) || math.IsInf(parsed, 0) {
+		return 0, fmt.Errorf("%s must be a finite number", name)
 	}
 	return parsed, nil
 }

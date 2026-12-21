@@ -26,9 +26,12 @@ import (
 	createhttp "github.com/Rogach26/avito-go-autumn-2026/internal/http/trip/create"
 	finishhttp "github.com/Rogach26/avito-go-autumn-2026/internal/http/trip/finish"
 	gethttp "github.com/Rogach26/avito-go-autumn-2026/internal/http/trip/get"
+	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/cache"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/kafka"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/postgres"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/postgres/transaction"
+	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/ratelimit"
+	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/retry"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/infra/telemetry"
 	"github.com/Rogach26/avito-go-autumn-2026/internal/producer/tripevents"
 	processedcommandrepository "github.com/Rogach26/avito-go-autumn-2026/internal/repository/processedcommand"
@@ -43,15 +46,18 @@ import (
 )
 
 type Container struct {
-	httpServer *http.Server
-	grpcServer *grpcserver.Server
-	pool       *pgxpool.Pool
-	push       *pushgateway.Client
-	positions  *positionworker.WorkerPool
-	consumer   *tripcommands.Consumer
-	producer   *kafka.Producer
-	telemetry  *telemetry.Telemetry
-	logger     *slog.Logger
+	httpServer  *http.Server
+	grpcServer  *grpcserver.Server
+	pool        *pgxpool.Pool
+	push        *pushgateway.Client
+	positions   *positionworker.WorkerPool
+	consumer    *tripcommands.Consumer
+	producer    *kafka.Producer
+	tripCache   *cache.Cache
+	cacheCancel context.CancelFunc
+	cacheDone   chan struct{}
+	telemetry   *telemetry.Telemetry
+	logger      *slog.Logger
 }
 
 func New(ctx context.Context, cfg config.Config) (*Container, error) {
@@ -101,7 +107,23 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
 	}
 
-	brokerProducer, err := kafka.NewProducer(cfg.BrokerBrokers, cfg.BrokerRequestTimeout)
+	resilienceMetrics, err := telemetry.NewResilienceMetrics(meter)
+	if err != nil {
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
+	}
+	cacheMetrics, err := telemetry.NewCacheMetrics(meter)
+	if err != nil {
+		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
+	}
+
+	retrier := retry.New(retry.Policy{
+		MaxAttempts: cfg.PushRetryMaxAttempts,
+		Initial:     cfg.PushBackoffInitial,
+		Max:         cfg.PushBackoffMax,
+		Multiplier:  cfg.PushBackoffMultiplier,
+		Jitter:      cfg.PushBackoffJitter,
+	}, logger, resilienceMetrics)
+	brokerProducer, err := kafka.NewProducer(cfg.BrokerBrokers, cfg.BrokerRequestTimeout, retrier)
 	if err != nil {
 		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, nil, nil)
 	}
@@ -117,6 +139,9 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		cfg.PushRequestTimeout,
 		telemetryProviders.TracerProvider(),
 		rpcMetrics,
+		retrier,
+		ratelimit.New(cfg.PushRateLimitRPS, cfg.PushRateLimitBurst),
+		resilienceMetrics,
 	)
 	if err != nil {
 		return nil, cleanupStartup(ctx, cfg.ShutdownTimeout, err, pool, telemetryProviders, brokerProducer, nil)
@@ -138,10 +163,11 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	}
 
 	txManager := transaction.NewManager(pool, cfg.DatabaseQueryTimeout, logger)
-	createUseCase := createusecase.New(repository, txManager, tripMetrics, logger)
-	getUseCase := getusecase.New(repository)
-	finishUseCase := finishusecase.New(repository, txManager, tripMetrics, eventProducer, logger)
-	createPositionUseCase := createposition.New(repository, txManager, positionMetrics, positionWorker)
+	tripCache := cache.New(repository, cacheMetrics, cfg.CacheShards, cfg.CacheMaxEntries, cfg.CacheTTL)
+	createUseCase := createusecase.New(repository, txManager, tripMetrics, logger, tripCache)
+	getUseCase := getusecase.New(tripCache)
+	finishUseCase := finishusecase.New(repository, txManager, tripMetrics, eventProducer, logger, tripCache)
+	createPositionUseCase := createposition.New(repository, txManager, positionMetrics, positionWorker, tripCache)
 	listPositionUseCase := listposition.New(repository)
 
 	processedCommandRepository := processedcommandrepository.NewRepository(pool, cfg.DatabaseQueryTimeout)
@@ -229,6 +255,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		positions:  positionWorker,
 		consumer:   commandConsumer,
 		producer:   brokerProducer,
+		tripCache:  tripCache,
 		telemetry:  telemetryProviders,
 		logger:     logger,
 	}, nil
@@ -258,6 +285,15 @@ func cleanupStartup(
 }
 
 func (c *Container) Start(ctx context.Context) {
+	cacheContext, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	c.cacheCancel = cancel
+	c.cacheDone = make(chan struct{})
+	go func() {
+		defer close(c.cacheDone)
+		c.logger.Info("trip cache cleanup started")
+		c.tripCache.Run(cacheContext)
+		c.logger.Info("trip cache cleanup stopped")
+	}()
 	c.positions.Start(ctx)
 	c.consumer.Start(ctx)
 }
@@ -314,11 +350,17 @@ func (c *Container) Shutdown(ctx context.Context) error {
 	for range 2 {
 		shutdownError = errors.Join(shutdownError, <-serverErrors)
 	}
+	c.cacheCancel()
 	if err := c.consumer.Shutdown(ctx); err != nil {
 		shutdownError = errors.Join(shutdownError, fmt.Errorf("shutdown trip command consumer: %w", err))
 	}
 	if err := c.positions.Shutdown(ctx); err != nil {
 		shutdownError = errors.Join(shutdownError, fmt.Errorf("shutdown position worker: %w", err))
+	}
+	select {
+	case <-c.cacheDone:
+	case <-ctx.Done():
+		shutdownError = errors.Join(shutdownError, fmt.Errorf("stop cache cleanup: %w", ctx.Err()))
 	}
 	if err := c.producer.Close(ctx); err != nil {
 		shutdownError = errors.Join(shutdownError, fmt.Errorf("close Kafka producer: %w", err))
